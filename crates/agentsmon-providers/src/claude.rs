@@ -112,12 +112,37 @@ impl CStatusRecord {
             .unwrap_or(fallback)
     }
 
+    /// A browser tool call still running 30 s after its `PreToolUse`. Claude
+    /// Desktop and Claude in Chrome ask for site access inside the tool call,
+    /// so Claude Code raises no hook and publishes `busy` while the user has
+    /// to answer. Browser actions normally finish well within that delay.
+    fn stalled_on_browser_approval(&self, hook_time: SystemTime, now: SystemTime) -> bool {
+        self.event == "PreToolUse"
+            && is_site_gated_browser_tool(&self.activity)
+            && now
+                .duration_since(hook_time)
+                .is_ok_and(|elapsed| elapsed >= BROWSER_APPROVAL_DELAY)
+    }
+
     fn last_activity(&self, file: &Path) -> SystemTime {
         DateTime::parse_from_rfc3339(&self.timestamp)
             .map(|date| date.with_timezone(&Utc).into())
             .or_else(|_| fs::metadata(file).and_then(|metadata| metadata.modified()))
             .unwrap_or(SystemTime::UNIX_EPOCH)
     }
+}
+
+const BROWSER_APPROVAL_DELAY: Duration = Duration::from_secs(30);
+
+/// Tools of the Claude Desktop built-in browser (local or through a linked
+/// computer) and of Claude in Chrome, which can stop on a site-access prompt.
+/// `preview_start` boots a dev server and may legitimately take longer.
+fn is_site_gated_browser_tool(tool: &str) -> bool {
+    let action = tool
+        .strip_prefix("mcp__Claude_Browser__")
+        .or_else(|| tool.strip_prefix("mcp__remote-devices__Claude_Browser__"))
+        .or_else(|| tool.strip_prefix("mcp__claude-in-chrome__"));
+    action.is_some_and(|action| action != "preview_start")
 }
 
 pub struct ProviderWatcher {
@@ -281,6 +306,11 @@ impl AgentProvider for ClaudeProvider {
                 Err(issue) => {
                     runtime_issue.get_or_insert(issue);
                 }
+            }
+            if state == AgentState::Active
+                && record.stalled_on_browser_approval(hook_time, SystemTime::now())
+            {
+                state = AgentState::Waiting;
             }
             let uri = focus_uri(
                 record.host_app.as_deref(),
@@ -773,6 +803,40 @@ mod tests {
         };
         assert_eq!(record("idle_prompt"), AgentState::Idle);
         assert_eq!(record("permission_prompt"), AgentState::Waiting);
+    }
+
+    #[test]
+    fn a_browser_tool_stalled_for_30_seconds_waits_for_site_approval() {
+        let record = |event: &str, tool: &str| {
+            serde_json::from_str::<CStatusRecord>(&format!(
+                r#"{{"session_id":"s","pid":42,"state":"active","event":"{event}","activity":"{tool}","timestamp":"2026-11-26T12:00:00Z"}}"#
+            ))
+            .unwrap()
+        };
+        let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let stalled = |event: &str, tool: &str, seconds: u64| {
+            record(event, tool)
+                .stalled_on_browser_approval(start, start + Duration::from_secs(seconds))
+        };
+        assert!(!stalled("PreToolUse", "mcp__Claude_Browser__navigate", 29));
+        assert!(stalled("PreToolUse", "mcp__Claude_Browser__navigate", 30));
+        assert!(stalled(
+            "PreToolUse",
+            "mcp__remote-devices__Claude_Browser__computer",
+            60
+        ));
+        assert!(stalled("PreToolUse", "mcp__claude-in-chrome__navigate", 60));
+        // Finished call, dev server boot, other tools.
+        assert!(!stalled("PostToolUse", "mcp__Claude_Browser__navigate", 60));
+        assert!(!stalled(
+            "PreToolUse",
+            "mcp__Claude_Browser__preview_start",
+            60
+        ));
+        assert!(!stalled("PreToolUse", "Bash", 60));
+        // A hook dated after the scan (clock skew) is not a stall.
+        assert!(!record("PreToolUse", "mcp__Claude_Browser__navigate")
+            .stalled_on_browser_approval(start, start - Duration::from_secs(60)));
     }
 
     #[test]

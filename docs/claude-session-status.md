@@ -148,6 +148,24 @@ Awaiting until then; a cron deleted from the interface, without a tool or a hook
 leaves it Awaiting until the next prompt. A WebSocket/MCP monitor is not a `local_bash`, so the registry
 then publishes `idle` and the card goes back to grey.
 
+## Browser site-access prompts (heuristic)
+
+Added on 26 November 2026. Claude Desktop's built-in browser
+(`mcp__Claude_Browser__*`, also behind `mcp__remote-devices__`) and Claude in
+Chrome (`mcp__claude-in-chrome__*`) ask the user for site access, or for each
+action on a site without site-level permission, inside the tool call. Claude
+Code is not involved: no `PermissionRequest` or `Notification` hook, and the
+registry stays `busy`.
+
+Rule: when the computed state is Active and the last hook is the
+`PreToolUse` of one of these tools, 30 s or more ago, the card is Waiting.
+`preview_start` is excluded (it boots a dev server). The `PostToolUse` that
+follows the answer brings the card back to green.
+
+Limits: a browser action slower than 30 s (very slow page) shows orange by
+mistake; a prompt answered within 30 s is never shown. Detection lags by up
+to the 10 s poll interval, since nothing is written while the prompt is open.
+
 ## Shells the session waits for
 
 Added on 16 November 2026 (CLI 2.1.325). Two kinds of background shell resume
