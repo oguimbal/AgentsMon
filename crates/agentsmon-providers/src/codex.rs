@@ -132,6 +132,15 @@ impl CodexStatusRecord {
             )
     }
 
+    /// Codex fills `transcript_path` in every hook of a persisted thread. Without
+    /// it, the thread is ephemeral: an internal thread the desktop starts on its
+    /// own. It has no rollout and no entry in Codex's thread list, so the desktop
+    /// cannot open it ("Chat unavailable on this computer"). It may be shut down
+    /// without a `Stop` hook and would then stay active forever.
+    fn is_ephemeral(&self) -> bool {
+        self.transcript_path.is_none()
+    }
+
     fn last_activity(&self, path: &Path) -> SystemTime {
         DateTime::parse_from_rfc3339(&self.timestamp)
             .map(|date| date.with_timezone(&Utc).into())
@@ -271,7 +280,7 @@ impl AgentProvider for CodexProvider {
         let archived_session_ids = self.archived_session_ids();
         let mut snapshots = Vec::new();
         for (record, last_activity) in records {
-            if archived_session_ids.contains(&record.session_id) {
+            if record.is_ephemeral() || archived_session_ids.contains(&record.session_id) {
                 continue;
             }
             if now.duration_since(last_activity).unwrap_or_default() > MAX_RECORD_AGE
@@ -621,6 +630,18 @@ mod tests {
         let provider =
             CodexProvider::with_roots(runtime.path().to_path_buf(), archived.path().to_path_buf());
         assert!(provider.archived_session_ids().contains(session_id));
+    }
+
+    #[test]
+    fn threads_without_a_transcript_are_ephemeral() {
+        // Shape written for an internal desktop thread: one prompt, no rollout,
+        // never a Stop hook.
+        let ephemeral: CodexStatusRecord = serde_json::from_str(
+            r#"{"session_id":"s","pid":42,"ppid":41,"state":"active","activity":"","timestamp":"2026-11-26T12:42:17Z","cwd":"/tmp/demo","event":"UserPromptSubmit"}"#,
+        )
+        .unwrap();
+        assert!(ephemeral.is_ephemeral());
+        assert!(!active_record(Some(PathBuf::from("/tmp/rollout.jsonl"))).is_ephemeral());
     }
 
     fn active_record(path: Option<PathBuf>) -> CodexStatusRecord {
